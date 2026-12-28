@@ -52,20 +52,37 @@ def guncel_sezon(bugun=None):
     return str(bugun.year if bugun.month >= 7 else bugun.year - 1)
 
 
-def sayfa_getir(url, api_key, premium=True, timeout=70, deneme=2):
-    """Sayfayı ScraperAPI üzerinden getirir ve HTML metnini döndürür."""
+TARAYICI_BASLIKLARI = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+                  'Chrome/131.0.0.0 Safari/537.36',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
+
+
+def sayfa_getir(url, api_key, basliklar=None, oturum=None, premium=True, timeout=70, deneme=2):
+    """Sayfayı ScraperAPI üzerinden getirir ve metnini döndürür.
+
+    basliklar: siteye iletilecek özel HTTP başlıkları (ScraperAPI'de keep_headers=true ile gider).
+    oturum: aynı sayıyla yapılan istekler ScraperAPI'de aynı proxy'yi kullanır (sticky session).
+    """
     if not api_key:
         raise VeriHatasi("ScraperAPI anahtarı tanımlı değil.")
     params = {'api_key': api_key, 'url': url}
     if premium:
         params['premium'] = 'true'
+    if basliklar:
+        params['keep_headers'] = 'true'
+    if oturum is not None:
+        params['session_number'] = str(oturum)
     son_hata = None
     for i in range(deneme):
         try:
-            r = requests.get(SCRAPER_API_URL, params=params, timeout=timeout)
+            r = requests.get(SCRAPER_API_URL, params=params, headers=basliklar or None, timeout=timeout)
             if r.status_code == 200 and r.text:
                 return r.text
             son_hata = f"HTTP {r.status_code}"
+            if r.status_code in (401, 403):   # anahtar hatalı ya da kredi bitmiş: tekrar denemenin anlamı yok
+                break
         except requests.RequestException as e:
             son_hata = type(e).__name__
         if i + 1 < deneme:
@@ -74,24 +91,69 @@ def sayfa_getir(url, api_key, premium=True, timeout=70, deneme=2):
 
 
 # --- UNDERSTAT -------------------------------------------------------------
+# Understat 2025'te oyuncu verisini sayfanın içinden çıkarıp ayrı bir JSON adresine taşıdı:
+#   https://understat.com/getLeagueData/<lig>/<sezon>  ->  {"players": [...], "teams": {...}, "dates": [...]}
+# Bu adres sadece "X-Requested-With: XMLHttpRequest" başlığıyla (tarayıcının arka plan isteği gibi) yanıt verir.
+
+def understat_json_ayikla(metin):
+    """getLeagueData yanıtından oyuncu listesini alır."""
+    try:
+        veri = json.loads(metin)
+    except ValueError:
+        baslik = re.search(r"<title[^>]*>(.*?)</title>", metin or "", re.S | re.I)
+        ipucu = f'başlığı "{baslik.group(1).strip()[:60]}" olan bir sayfa' if baslik else f"{len(metin or '')} karakterlik JSON olmayan bir yanıt"
+        raise VeriHatasi(f"Understat JSON yerine {ipucu} döndürdü.")
+    oyuncular = veri.get('players') if isinstance(veri, dict) else None
+    if not isinstance(oyuncular, list):
+        raise VeriHatasi("Understat yanıtında oyuncu listesi yok.")
+    return oyuncular
+
 
 def understat_oyunculari_ayikla(html):
-    """Understat lig sayfasındaki playersData JSON'unu listeye çevirir."""
+    """Eski düzen: lig sayfasındaki playersData JSON'unu listeye çevirir."""
     m = re.search(r"var\s+playersData\s*=\s*JSON\.parse\((['\"])(.*?)\1\)", html, re.S)
     if not m:
-        raise VeriHatasi("Sayfada playersData bulunamadı (Cloudflare sayfası gelmiş olabilir).")
+        raise VeriHatasi("Sayfada playersData bulunamadı.")
     ham = m.group(2)
     return json.loads(bytes(ham, 'utf-8').decode('unicode_escape'))
 
 
+def understat_lig_cek(kod, sezon, api_key, getir=None, oturum=None):
+    """Bir ligin oyuncularını çeker: önce JSON adresi, olmazsa lig sayfası."""
+    getir = getir or sayfa_getir
+    lig_url = f"https://understat.com/league/{kod}/{sezon}"
+    json_url = f"https://understat.com/getLeagueData/{kod}/{sezon}"
+    json_basliklari = dict(TARAYICI_BASLIKLARI, **{
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json, text/javascript, */*; q=0.01',
+        'Referer': lig_url,
+    })
+    hatalar = []
+    try:
+        return understat_json_ayikla(getir(json_url, api_key, basliklar=json_basliklari, oturum=oturum))
+    except VeriHatasi as e:
+        hatalar.append(f"JSON: {e}")
+    # Yedek yol: lig sayfasını aynı oturumla aç (çerezler oluşsun), sayfada veri varsa onu kullan,
+    # yoksa JSON adresini bir kez daha dene.
+    try:
+        html = getir(lig_url, api_key, oturum=oturum)
+        try:
+            return understat_oyunculari_ayikla(html)
+        except VeriHatasi:
+            pass
+        return understat_json_ayikla(getir(json_url, api_key, basliklar=json_basliklari, oturum=oturum))
+    except VeriHatasi as e:
+        hatalar.append(f"sayfa: {e}")
+    raise VeriHatasi(" / ".join(hatalar))
+
+
 def understat_cek(api_key, sezon=None, getir=None):
     """5 ligin oyuncu istatistiklerini çeker. (DataFrame, uyarı listesi) döndürür."""
-    getir = getir or sayfa_getir
     sezon = sezon or guncel_sezon()
     tum, uyarilar = [], []
-    for kod, ad in LIGLER.items():
+    for sira, (kod, ad) in enumerate(LIGLER.items()):
         try:
-            oyuncular = understat_oyunculari_ayikla(getir(f"https://understat.com/league/{kod}/{sezon}", api_key))
+            oyuncular = understat_lig_cek(kod, sezon, api_key, getir=getir, oturum=int(time.time()) % 100000 + sira)
         except (VeriHatasi, ValueError) as e:
             uyarilar.append(f"{ad}: {e}")
             continue
