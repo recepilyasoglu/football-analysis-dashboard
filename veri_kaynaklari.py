@@ -301,6 +301,27 @@ PITCH_ISTATISTIKLER = {
 }
 
 
+def pitch_mevki(pozisyon_id):
+    """PitchAPI'nin position_id değerini Understat tarzı harfe çevirir.
+
+    İki numaralandırma da destekleniyor: 0-3 (kaleci, defans, orta saha, forvet) ve
+    ayrıntılı kimlikler (11 kaleci, 20-59 defans, 60-99 orta saha, 100+ forvet).
+    """
+    try:
+        k = int(pozisyon_id)
+    except (TypeError, ValueError):
+        return ''
+    if 0 <= k <= 3:
+        return ['GK', 'D', 'M', 'F'][k]
+    if k < 20:
+        return 'GK'
+    if k < 60:
+        return 'D'
+    if k < 100:
+        return 'M'
+    return 'F'
+
+
 def pitch_stat_degerleri(gruplar):
     """Bir oyuncunun stat gruplarını {istatistik: değer} sözlüğüne çevirir."""
     sonuc = {}
@@ -333,7 +354,7 @@ def pitch_mac_satirlari(istemci, mac_id, takimlar):
         satirlar[oyuncu['id']] = {
             'player_id': oyuncu['id'], 'player': oyuncu.get('name'),
             'team': takimlar.get(p.get('team_id'), p.get('team_id')),
-            'is_gk': 'saves' in stat,
+            'is_gk': 'saves' in stat, 'pos': pitch_mevki(oyuncu.get('position_id', p.get('position_id'))),
             'minutes': stat.get('minutes', 0), 'goals': stat.get('goals', 0), 'assists': stat.get('assists', 0),
             'shots': stat.get('shots', 0), 'xG': stat.get('xg'), 'xA_fotmob': stat.get('xa'),
             'key_passes': 0, 'xA': None, 'xGChain': None, 'xGBuildup': None, 'games': 1,
@@ -347,7 +368,7 @@ def pitch_mac_satirlari(istemci, mac_id, takimlar):
         oyuncu = p.get('player') or {}
         s = satirlar.setdefault(oyuncu.get('id'), {
             'player_id': oyuncu.get('id'), 'player': oyuncu.get('name'),
-            'team': takimlar.get(p.get('team_id'), p.get('team_id')), 'is_gk': False,
+            'team': takimlar.get(p.get('team_id'), p.get('team_id')), 'is_gk': False, 'pos': '',
             'minutes': 0, 'goals': 0, 'assists': 0, 'shots': 0, 'xG': None, 'xA_fotmob': None,
             'key_passes': 0, 'xA': None, 'xGChain': None, 'xGBuildup': None, 'games': 1,
         })
@@ -435,6 +456,7 @@ def pitch_cek(api_key, sezon=None, istemci=None, isci=6):
         player=('player', 'last'),
         team=('team', lambda t: ','.join(dict.fromkeys(x for x in t if x))),
         is_gk=('is_gk', 'max'), games=('games', 'sum'),
+        pos=('pos', lambda x: (x[x != ''].mode().iloc[0] if (x != '').any() else '')),
         minutes=('minutes', 'sum'), goals=('goals', 'sum'), assists=('assists', 'sum'),
         shots=('shots', 'sum'), key_passes=('key_passes', 'sum'),
         xG=('xG', lambda x: x.sum(min_count=1)), xA=('xA', lambda x: x.sum(min_count=1)),
@@ -442,8 +464,8 @@ def pitch_cek(api_key, sezon=None, istemci=None, isci=6):
     )
     if toplam['xG'].isna().all():
         uyarilar.append("PitchAPI oyuncu xG değerini beklenen alanda vermedi; xG grafikleri boş kalabilir.")
-    toplam['position'] = toplam['is_gk'].map(lambda g: 'GK' if g else '')
-    toplam = toplam.drop(columns=['is_gk', 'player_id'])
+    toplam['position'] = [('GK' if g else p) for g, p in zip(toplam['is_gk'], toplam['pos'])]
+    toplam = toplam.drop(columns=['is_gk', 'player_id', 'pos'])
     for c in ['minutes', 'goals', 'assists', 'shots', 'key_passes', 'xG', 'xA', 'xGChain', 'xGBuildup']:
         toplam[c] = toplam[c].fillna(0)
     toplam['goals'] = toplam['goals'].astype(int)

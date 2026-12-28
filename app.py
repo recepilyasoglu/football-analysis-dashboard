@@ -145,6 +145,9 @@ def verileri_hazirla(pitch_key, scraper_key):
 
     if 'position' in df_istatistik.columns:
         df_istatistik['sade_pozisyon'] = df_istatistik['position'].apply(sade_pozisyon_bul)
+        bilinmeyen = (df_istatistik['sade_pozisyon'] == 'Diğer').mean()
+        if bilinmeyen > 0.5:
+            st.warning(f"⚠️ Oyuncuların %{bilinmeyen * 100:.0f}'inin mevkisi bulunamadı; mevkiye göre ayrılan sekmeler eksik görünebilir.")
 
     mevcut_sure = next((col for col in ['time', 'minutes', 'min', 'dakika', 'süre', 'mins'] if col in df_istatistik.columns), None)
     metrikler_map = {'xg': 'xG_90', 'xa': 'xA_90', 'shots': 'shots_90', 'key_passes': 'key_passes_90', 'xgchain': 'xGChain_90', 'xgbuildup': 'xGBuildup_90', 'goals': 'goals_90', 'assists': 'assists_90'}
