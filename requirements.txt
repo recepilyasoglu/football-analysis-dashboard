@@ -1,6 +1,6 @@
 streamlit
 pandas
+numpy
 plotly
-soccerdata
-cloudscraper
-curl_cffi
+requests
+lxml

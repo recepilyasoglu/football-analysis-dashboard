@@ -16,7 +16,7 @@ Böylece isimler farklı formatlarda yazılmış olsa bile (örn. *Kylian Mbapp�
 ## ✨ Öne Çıkan Özellikler
 
 - 🤖 **Akıllı Veri Eşleştirme:** Özel `super_temizle` fonksiyonu ve `difflib` algoritması sayesinde farklı veri setlerindeki özel karakterli ve uyumsuz isimler %80 benzerlik eşiğiyle otomatik eşleşir.
-- 🔄 **Bağımsız ve Dinamik Veri Çekme:** Dış kütüphanelere bağlı kalmadan saf Python kullanılarak Understat'ın JSON yapısı çözümlenir ve veriler otomatik güncellenir.
+- 🔄 **Tamamen Canlı Veri:** Understat ve FBref verileri her açılışta canlı çekilir, hiçbir CSV dosyası tutulmaz.
 - 🎯 **Mevkiye Özel Sekmeler ve Tablolar:**
   - **Keskin Nişancılar:** Forvetler için Gol vs xG analizi.
   - **10 Numaralar & Kanatlar:** Playmaker'lar için Asist vs xA analizi.
@@ -27,38 +27,39 @@ Böylece isimler farklı formatlarda yazılmış olsa bile (örn. *Kylian Mbapp�
 
 ## 📂 Veri Kaynakları
 
-1. **İstatistikler:** [Understat](https://understat.com/) (xG, xA, Dakika, Gol vb.)
-2. **Yaş ve Profil:** [FBref](https://fbref.com/) (Oyuncu Doğum Yılları)
-3. **Kaleci Verileri:** Manuel/Dışa Aktarılmış Kaleci CSV veri seti.
+Hiçbir veri dosyada tutulmaz. Pano her açıldığında (12 saatlik önbellekle) verileri canlı çeker:
+
+1. **İstatistikler:** [Understat](https://understat.com/) (xG, xA, xGChain, xGBuildup, dakika, gol vb.)
+2. **Yaşlar:** [FBref](https://fbref.com/) 5 Büyük Lig oyuncu tablosu
+3. **Kaleci Verileri:** [FBref](https://fbref.com/) 5 Büyük Lig kaleci tablosu (kurtarış %, yenilen gol, gol yemeden biten maç)
+
+İki site de Cloudflare arkasında olduğu için istekler [ScraperAPI](https://www.scraperapi.com/) üzerinden gider.
 
 ## 🛠️ Kurulum ve Çalıştırma
 
-Projeyi kendi bilgisayarınızda çalıştırmak için aşağıdaki adımları izleyebilirsiniz:
-
-1. Repoyu bilgisayarınıza klonlayın:
+1. Repoyu klonlayın:
    ```bash
-   git clone https://github.com/KULLANICI_ADIN/REPO_ADIN.git
-   cd REPO_ADIN
+   git clone https://github.com/recepilyasoglu/football-analysis-dashboard.git
+   cd football-analysis-dashboard
    ```
 
 2. Gerekli kütüphaneleri yükleyin:
    ```bash
    pip install -r requirements.txt
    ```
-   *(Not: `requirements.txt` dosyanızda pandas, streamlit, plotly, requests gibi kütüphanelerin bulunduğundan emin olun.)*
 
-3. Uygulamayı başlatın:
+3. ScraperAPI anahtarınızı ekleyin. `.streamlit/secrets.toml.example` dosyasını `.streamlit/secrets.toml` olarak kopyalayıp anahtarı yazın. Streamlit Cloud'da aynı satırı uygulamanın **Settings > Secrets** bölümüne ekleyin. Anahtar asla koda yazılmaz.
+
+4. Uygulamayı başlatın:
    ```bash
    streamlit run app.py
    ```
 
 ## 📜 Dosya Yapısı
 
-- `app.py`: Streamlit arayüzünü, görselleştirmeleri ve Fuzzy Matching algoritmalarını içeren ana uygulama dosyası.
-- `otomatik_veri_cek.py`: Understat üzerinden güncel sezon verilerini kazıyan bağımsız Python scripti.
-- `otomatik_understat_verileri.csv`: Bot tarafından çekilen güncel ana istatistik dosyası.
-- `oyuncu_dogum_tarihleri.csv`: FBref tabanlı, akıllı okuyucu ile işlenen yaş dosyası.
-- `kaleci_verileri.csv`: Kalecilere özel (Save%, GA90 vb.) istatistikleri barındıran dosya.
+- `app.py`: Streamlit arayüzü, filtreler, grafikler ve benzerlik motoru.
+- `veri_kaynaklari.py`: Understat ve FBref'ten canlı veri çekme, isim eşleştirme (Fuzzy Matching) ve birleştirme.
+- `.streamlit/secrets.toml.example`: API anahtarı için örnek ayar dosyası.
 
 ---
 *Bu proje açık kaynaklıdır ve futbol veri analizine ilgi duyan herkesin katkısına açıktır.*
