@@ -34,6 +34,18 @@ class VeriHatasi(Exception):
     """Bir kaynaktan veri alınamadığında fırlatılır."""
 
 
+class UnderstatBakimda(VeriHatasi):
+    """Understat tüm adreslerde bakım sayfası ("We will come back soon") gösteriyor."""
+
+
+BAKIM_IFADESI = "we will come back soon"
+
+
+def bakim_kontrol(metin):
+    if BAKIM_IFADESI in (metin or "").lower():
+        raise UnderstatBakimda("Understat şu anda bakım sayfası gösteriyor (\"We will come back soon\"), veri vermiyor.")
+
+
 # --- YARDIMCILAR ---------------------------------------------------------
 
 def super_temizle(isim):
@@ -97,6 +109,7 @@ def sayfa_getir(url, api_key, basliklar=None, oturum=None, premium=True, timeout
 
 def understat_json_ayikla(metin):
     """getLeagueData yanıtından oyuncu listesini alır."""
+    bakim_kontrol(metin)
     try:
         veri = json.loads(metin)
     except ValueError:
@@ -111,6 +124,7 @@ def understat_json_ayikla(metin):
 
 def understat_oyunculari_ayikla(html):
     """Eski düzen: lig sayfasındaki playersData JSON'unu listeye çevirir."""
+    bakim_kontrol(html)
     m = re.search(r"var\s+playersData\s*=\s*JSON\.parse\((['\"])(.*?)\1\)", html, re.S)
     if not m:
         raise VeriHatasi("Sayfada playersData bulunamadı.")
@@ -131,6 +145,8 @@ def understat_lig_cek(kod, sezon, api_key, getir=None, oturum=None):
     hatalar = []
     try:
         return understat_json_ayikla(getir(json_url, api_key, basliklar=json_basliklari, oturum=oturum))
+    except UnderstatBakimda:
+        raise
     except VeriHatasi as e:
         hatalar.append(f"JSON: {e}")
     # Yedek yol: lig sayfasını aynı oturumla aç (çerezler oluşsun), sayfada veri varsa onu kullan,
@@ -139,9 +155,13 @@ def understat_lig_cek(kod, sezon, api_key, getir=None, oturum=None):
         html = getir(lig_url, api_key, oturum=oturum)
         try:
             return understat_oyunculari_ayikla(html)
+        except UnderstatBakimda:
+            raise
         except VeriHatasi:
             pass
         return understat_json_ayikla(getir(json_url, api_key, basliklar=json_basliklari, oturum=oturum))
+    except UnderstatBakimda:
+        raise
     except VeriHatasi as e:
         hatalar.append(f"sayfa: {e}")
     raise VeriHatasi(" / ".join(hatalar))
@@ -154,6 +174,8 @@ def understat_cek(api_key, sezon=None, getir=None):
     for sira, (kod, ad) in enumerate(LIGLER.items()):
         try:
             oyuncular = understat_lig_cek(kod, sezon, api_key, getir=getir, oturum=int(time.time()) % 100000 + sira)
+        except UnderstatBakimda:
+            raise   # site tamamen kapalı: kalan liglere boşuna ScraperAPI kredisi harcama
         except (VeriHatasi, ValueError) as e:
             uyarilar.append(f"{ad}: {e}")
             continue

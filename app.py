@@ -3,6 +3,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import os
+import time
 import numpy as np
 
 import veri_kaynaklari as vk
@@ -32,6 +33,29 @@ def understat_verisi(api_key, sezon):
     return df, uyarilar
 
 
+# Başarısız denemeyi 30 dakika hatırla: Understat kapalıyken her sayfa açılışında
+# ScraperAPI kredisi harcanmasın.
+HATA_BEKLEME_SN = 1800
+
+
+@st.cache_resource
+def understat_hata_kaydi():
+    return {}
+
+
+def understat_verisi_guvenli(api_key, sezon):
+    kayit = understat_hata_kaydi()
+    if kayit.get('zaman') and time.time() - kayit['zaman'] < HATA_BEKLEME_SN:
+        raise kayit['hata']
+    try:
+        sonuc = understat_verisi(api_key, sezon)
+    except vk.VeriHatasi as e:
+        kayit.update(zaman=time.time(), hata=e)
+        raise
+    kayit.clear()
+    return sonuc
+
+
 @st.cache_data(ttl=43200, show_spinner="FBref'ten oyuncu yaşları çekiliyor...")
 def fbref_yaslari(api_key):
     return vk.fbref_yaslari_cek(api_key)
@@ -55,7 +79,11 @@ def sade_pozisyon_bul(poz_metni):
 
 def verileri_hazirla(api_key):
     try:
-        df_istatistik, uyarilar = understat_verisi(api_key, vk.guncel_sezon())
+        df_istatistik, uyarilar = understat_verisi_guvenli(api_key, vk.guncel_sezon())
+    except vk.UnderstatBakimda:
+        st.info("🛠️ Understat şu anda bakımda ve hiçbir sayfasında veri vermiyor (\"We will come back soon\"). "
+                "Site geri gelince pano kendiliğinden çalışacak; 30 dakikada bir yeniden denenir.")
+        return pd.DataFrame()
     except vk.VeriHatasi as e:
         for u in str(e).split(" | "):
             st.warning(f"⚠️ Understat: {u}")
