@@ -25,7 +25,11 @@ def api_anahtari():
 # --- 3. CANLI VERİ (her kaynak ayrı önbellekte, 12 saatte bir yenilenir) ---
 @st.cache_data(ttl=43200, show_spinner="Understat istatistikleri çekiliyor...")
 def understat_verisi(api_key, sezon):
-    return vk.understat_cek(api_key, sezon)
+    df, uyarilar = vk.understat_cek(api_key, sezon)
+    if df.empty:
+        # Hata fırlatınca Streamlit sonucu önbelleğe almaz; böylece boş sonuç 12 saat takılı kalmaz
+        raise vk.VeriHatasi(" | ".join(uyarilar) or "Understat boş yanıt verdi.")
+    return df, uyarilar
 
 
 @st.cache_data(ttl=43200, show_spinner="FBref'ten oyuncu yaşları çekiliyor...")
@@ -50,12 +54,15 @@ def sade_pozisyon_bul(poz_metni):
 
 
 def verileri_hazirla(api_key):
-    df_istatistik, uyarilar = understat_verisi(api_key, vk.guncel_sezon())
+    try:
+        df_istatistik, uyarilar = understat_verisi(api_key, vk.guncel_sezon())
+    except vk.VeriHatasi as e:
+        for u in str(e).split(" | "):
+            st.warning(f"⚠️ Understat: {u}")
+        st.error("🚨 Understat'tan hiç veri çekilemedi. Biraz sonra sayfayı yenileyin.")
+        return pd.DataFrame()
     for u in uyarilar:
         st.warning(f"⚠️ Understat: {u}")
-    if df_istatistik.empty:
-        st.error("🚨 Understat'tan hiç veri çekilemedi. Biraz sonra sayfayı yenileyin (menüden Clear cache).")
-        return pd.DataFrame()
 
     df_istatistik = df_istatistik.copy()
     df_istatistik['merge_key'] = df_istatistik['player'].apply(vk.super_temizle)
