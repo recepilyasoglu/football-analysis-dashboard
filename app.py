@@ -25,6 +25,8 @@ def anahtar_oku(ad):
 
 
 # --- 3. CANLI VERİ (her kaynak ayrı önbellekte, 12 saatte bir yenilenir) ---
+# Veri işleme değiştiğinde bu sayıyı artırın: önbellekteki eski sonuçlar beklemeden yenilenir.
+VERI_SURUMU = 3
 @st.cache_data(ttl=43200, show_spinner="Understat istatistikleri çekiliyor...")
 def understat_verisi(api_key, sezon):
     df, uyarilar = vk.understat_cek(api_key, sezon)
@@ -34,31 +36,36 @@ def understat_verisi(api_key, sezon):
     return df, uyarilar
 
 
-# Başarısız denemeyi 30 dakika hatırla: Understat kapalıyken her sayfa açılışında
-# ScraperAPI kredisi harcanmasın.
+# Başarısız denemeyi 30 dakika hatırla: kapalı bir kaynak her sayfa açılışında
+# hem ScraperAPI kredisi harcamasın hem de sayfayı bekletmesin.
 HATA_BEKLEME_SN = 1800
 
 
 @st.cache_resource
-def understat_hata_kaydi():
+def hata_hafizasi():
     return {}
 
 
-def understat_verisi_guvenli(api_key, sezon):
-    kayit = understat_hata_kaydi()
-    if kayit.get('zaman') and time.time() - kayit['zaman'] < HATA_BEKLEME_SN:
+def hatayi_hatirlayarak(ad, fonksiyon, *args):
+    kayitlar = hata_hafizasi()
+    kayit = kayitlar.get(ad)
+    if kayit and time.time() - kayit['zaman'] < HATA_BEKLEME_SN:
         raise kayit['hata']
     try:
-        sonuc = understat_verisi(api_key, sezon)
+        sonuc = fonksiyon(*args)
     except vk.VeriHatasi as e:
-        kayit.update(zaman=time.time(), hata=e)
+        kayitlar[ad] = {'zaman': time.time(), 'hata': e}
         raise
-    kayit.clear()
+    kayitlar.pop(ad, None)
     return sonuc
 
 
+def understat_verisi_guvenli(api_key, sezon):
+    return hatayi_hatirlayarak('understat', understat_verisi, api_key, sezon)
+
+
 @st.cache_data(ttl=43200, show_spinner="PitchAPI'den bu sezonun maçları toplanıyor (ilk açılış birkaç dakika sürebilir)...")
-def pitch_verisi(api_key, sezon):
+def pitch_verisi(api_key, sezon, surum=VERI_SURUMU):
     df, uyarilar = vk.pitch_cek(api_key, sezon)
     if df.empty:
         raise vk.VeriHatasi(" | ".join(uyarilar) or "PitchAPI boş yanıt verdi.")
@@ -89,12 +96,12 @@ def istatistikleri_getir(pitch_key, scraper_key):
 
 
 @st.cache_data(ttl=43200, show_spinner="FBref'ten oyuncu yaşları ve mevkileri çekiliyor...")
-def fbref_oyuncu_bilgisi(api_key):
+def fbref_oyuncu_bilgisi(api_key, surum=VERI_SURUMU):
     return vk.fbref_oyuncu_bilgisi_cek(api_key)
 
 
 @st.cache_data(ttl=43200, show_spinner="FBref'ten kaleci istatistikleri çekiliyor...")
-def fbref_kalecileri(api_key):
+def fbref_kalecileri(api_key, surum=VERI_SURUMU):
     return vk.fbref_kalecileri_cek(api_key)
 
 
@@ -128,18 +135,21 @@ def verileri_hazirla(pitch_key, scraper_key):
     try:
         if not scraper_key:
             raise vk.VeriHatasi("SCRAPER_API_KEY tanımlı değil.")
-        df_istatistik = vk.yaslari_ekle(df_istatistik, fbref_oyuncu_bilgisi(scraper_key))
+        df_istatistik = vk.yaslari_ekle(df_istatistik, hatayi_hatirlayarak('fbref_oyuncu', fbref_oyuncu_bilgisi, scraper_key))
     except vk.VeriHatasi as e:
-        st.warning(f"⚠️ Yaş ve mevki çekilemedi, U23 ve mevki filtreleri eksik kalabilir: {e}")
+        st.warning(f"⚠️ FBref'ten yaşlar çekilemedi, U23 filtresi çalışmaz (30 dakikada bir yeniden denenir): {e}")
         df_istatistik['Age'] = pd.array([pd.NA] * len(df_istatistik), dtype='Int64')
 
     # Kaleciler (FBref)
     try:
         if not scraper_key:
             raise vk.VeriHatasi("SCRAPER_API_KEY tanımlı değil.")
-        df_istatistik = vk.kalecileri_ekle(df_istatistik, fbref_kalecileri(scraper_key))
+        df_istatistik = vk.kalecileri_ekle(df_istatistik, hatayi_hatirlayarak('fbref_kaleci', fbref_kalecileri, scraper_key))
     except vk.VeriHatasi as e:
-        st.warning(f"⚠️ Kaleci istatistikleri çekilemedi: {e}")
+        if kaynak == "PitchAPI":
+            st.info("ℹ️ FBref'e ulaşılamadı; kaleci değerleri PitchAPI maç verilerinden hesaplandı.")
+        else:
+            st.warning(f"⚠️ Kaleci istatistikleri çekilemedi: {e}")
 
     df_istatistik = df_istatistik.drop(columns=['merge_key'], errors='ignore')
 

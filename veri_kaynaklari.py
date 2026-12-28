@@ -75,7 +75,7 @@ TARAYICI_BASLIKLARI = {
 }
 
 
-def sayfa_getir(url, api_key, basliklar=None, oturum=None, premium=True, timeout=70, deneme=2):
+def sayfa_getir(url, api_key, basliklar=None, oturum=None, premium=True, timeout=70, deneme=2, ultra=False):
     """Sayfayı ScraperAPI üzerinden getirir ve metnini döndürür.
 
     basliklar: siteye iletilecek özel HTTP başlıkları (ScraperAPI'de keep_headers=true ile gider).
@@ -84,7 +84,9 @@ def sayfa_getir(url, api_key, basliklar=None, oturum=None, premium=True, timeout
     if not api_key:
         raise VeriHatasi("ScraperAPI anahtarı tanımlı değil.")
     params = {'api_key': api_key, 'url': url}
-    if premium:
+    if ultra:
+        params['ultra_premium'] = 'true'   # en zor korumalar için (ScraperAPI'de daha çok kredi harcar)
+    elif premium:
         params['premium'] = 'true'
     if basliklar:
         params['keep_headers'] = 'true'
@@ -298,6 +300,7 @@ PITCH_ISTATISTIKLER = {
     'shots': ({'total_shots', 'shots'}, {'total shots', 'shots'}),
     'minutes': ({'minutes_played', 'mins_played', 'minutes'}, {'minutes played', 'minutes'}),
     'saves': ({'saves'}, {'saves'}),
+    'conceded': ({'goals_conceded', 'conceded'}, {'goals conceded', 'conceded'}),
 }
 
 
@@ -358,7 +361,21 @@ def pitch_mac_satirlari(istemci, mac_id, takimlar):
             'minutes': stat.get('minutes', 0), 'goals': stat.get('goals', 0), 'assists': stat.get('assists', 0),
             'shots': stat.get('shots', 0), 'xG': stat.get('xg'), 'xA_fotmob': stat.get('xa'),
             'key_passes': 0, 'xA': None, 'xGChain': None, 'xGBuildup': None, 'games': 1,
+            'saves': stat.get('saves'), 'conceded': stat.get('conceded'),
         }
+
+    # /players mevki vermediyse kadrolardan al (kadroda her oyuncunun position_id'si var)
+    if satirlar and not any(r['pos'] for r in satirlar.values()):
+        try:
+            kadro = istemci.get(f'/matches/{mac_id}/lineups') or {}
+        except VeriHatasi:
+            kadro = {}
+        for taraf in ('home', 'away'):
+            yan = kadro.get(taraf) or {}
+            for k in (yan.get('starters') or []) + (yan.get('subs') or []):
+                r = satirlar.get(k.get('player_id'))
+                if r is not None and not r['pos']:
+                    r['pos'] = pitch_mevki(k.get('position_id'))
 
     try:
         ileri = istemci.get(f'/matches/{mac_id}/advanced/players') or {}
@@ -371,6 +388,7 @@ def pitch_mac_satirlari(istemci, mac_id, takimlar):
             'team': takimlar.get(p.get('team_id'), p.get('team_id')), 'is_gk': False, 'pos': '',
             'minutes': 0, 'goals': 0, 'assists': 0, 'shots': 0, 'xG': None, 'xA_fotmob': None,
             'key_passes': 0, 'xA': None, 'xGChain': None, 'xGBuildup': None, 'games': 1,
+            'saves': None, 'conceded': None,
         })
         yaratim = p.get('creation') or {}
         pas = p.get('passing') or {}
@@ -450,8 +468,10 @@ def pitch_cek(api_key, sezon=None, istemci=None, isci=6):
     df = pd.DataFrame(satirlar)
     if df.empty:
         return df, uyarilar
-    for c in ['minutes', 'goals', 'assists', 'shots', 'key_passes', 'xG', 'xA', 'xGChain', 'xGBuildup']:
+    for c in ['minutes', 'goals', 'assists', 'shots', 'key_passes', 'xG', 'xA', 'xGChain', 'xGBuildup', 'saves', 'conceded']:
         df[c] = pd.to_numeric(df[c], errors='coerce')
+    # Kaleci için gol yemeden biten maç: en az 60 dakika oynayıp 0 gol yemek
+    df['cs'] = ((df['is_gk']) & (df['conceded'] == 0) & (df['minutes'] >= 60)).astype(int)
     toplam = df.groupby(['player_id', 'league'], as_index=False).agg(
         player=('player', 'last'),
         team=('team', lambda t: ','.join(dict.fromkeys(x for x in t if x))),
@@ -461,7 +481,18 @@ def pitch_cek(api_key, sezon=None, istemci=None, isci=6):
         shots=('shots', 'sum'), key_passes=('key_passes', 'sum'),
         xG=('xG', lambda x: x.sum(min_count=1)), xA=('xA', lambda x: x.sum(min_count=1)),
         xGChain=('xGChain', lambda x: x.sum(min_count=1)), xGBuildup=('xGBuildup', lambda x: x.sum(min_count=1)),
+        saves=('saves', lambda x: x.sum(min_count=1)), conceded=('conceded', lambda x: x.sum(min_count=1)),
+        cs=('cs', 'sum'),
     )
+    # Kaleci istatistikleri (FBref'e ulaşılamazsa panonun kullandığı değerler)
+    kaleci = toplam['is_gk'].astype(bool)
+    karsilanan = toplam['saves'] + toplam['conceded']
+    toplam['ga'] = toplam['conceded'].where(kaleci)
+    toplam['ga90'] = (toplam['conceded'] * 90 / toplam['minutes'].where(toplam['minutes'] > 0)).round(2).where(kaleci)
+    toplam['save_percent'] = (toplam['saves'] * 100 / karsilanan.where(karsilanan > 0)).round(1).where(kaleci)
+    toplam['saves'] = toplam['saves'].where(kaleci)
+    toplam['cs'] = toplam['cs'].where(kaleci)
+    toplam = toplam.drop(columns=['conceded'])
     if toplam['xG'].isna().all():
         uyarilar.append("PitchAPI oyuncu xG değerini beklenen alanda vermedi; xG grafikleri boş kalabilir.")
     toplam['position'] = [('GK' if g else p) for g, p in zip(toplam['is_gk'], toplam['pos'])]
@@ -471,10 +502,24 @@ def pitch_cek(api_key, sezon=None, istemci=None, isci=6):
     toplam['goals'] = toplam['goals'].astype(int)
     toplam['assists'] = toplam['assists'].astype(int)
     toplam.columns = [c.lower() for c in toplam.columns]
+    if (toplam['position'] == '').mean() > 0.5:
+        uyarilar.append("PitchAPI oyuncuların çoğu için mevki vermedi.")
     return toplam, uyarilar
 
 
 # --- FBREF -----------------------------------------------------------------
+
+def fbref_sayfasi(url, api_key, getir=None):
+    """FBref sayfasını getirir: premium olmazsa bir kez ultra_premium ile dener."""
+    getir = getir or sayfa_getir
+    try:
+        return getir(url, api_key, deneme=1)
+    except VeriHatasi as ilk:
+        try:
+            return getir(url, api_key, deneme=1, ultra=True)
+        except VeriHatasi as ikinci:
+            raise VeriHatasi(f"FBref alınamadı (premium: {ilk}; ultra_premium: {ikinci})")
+
 
 def fbref_tablosu_ayikla(html, tablo_id):
     """FBref sayfasından id'si verilen tabloyu okur.
@@ -529,7 +574,7 @@ def fbref_mevki_coz(pos):
 def fbref_oyuncu_bilgisi_cek(api_key, getir=None):
     """5 ligdeki oyuncuların yaşını ve mevkisini {temiz_isim: (yaş, mevki)} olarak döndürür."""
     getir = getir or sayfa_getir
-    df = fbref_tablosu_ayikla(getir(FBREF_STANDART_URL, api_key), 'stats_standard')
+    df = fbref_tablosu_ayikla(fbref_sayfasi(FBREF_STANDART_URL, api_key, getir), 'stats_standard')
     if 'Player' not in df.columns or not ({'Age', 'Born'} & set(df.columns)):
         raise VeriHatasi(f"FBref oyuncu tablosunda Player/Age kolonları yok: {list(df.columns)[:12]}")
     bos = pd.Series([pd.NA] * len(df))
@@ -549,7 +594,7 @@ def fbref_yaslari_cek(api_key, getir=None):
 def fbref_kalecileri_cek(api_key, getir=None):
     """Kaleci istatistiklerini (gol, kurtarış, kurtarış %, gol yemeden) çeker."""
     getir = getir or sayfa_getir
-    df = fbref_tablosu_ayikla(getir(FBREF_KALECI_URL, api_key), 'stats_keeper')
+    df = fbref_tablosu_ayikla(fbref_sayfasi(FBREF_KALECI_URL, api_key, getir), 'stats_keeper')
     df.columns = [c.lower().replace('%', '_percent') for c in df.columns]
     if 'player' not in df.columns:
         raise VeriHatasi("FBref kaleci tablosunda Player kolonu yok.")
@@ -611,7 +656,10 @@ def kalecileri_ekle(df, df_k, cutoff=0.85):
             if m:
                 esleme[k] = m[0]
     df['gk_key'] = df['merge_key'].map(esleme)
-    df = df.merge(df_k.rename(columns={'merge_key': 'gk_key'}), on='gk_key', how='left')
+    df = df.merge(df_k.rename(columns={'merge_key': 'gk_key'}), on='gk_key', how='left', suffixes=('', '_fbref'))
+    for c in [c[:-6] for c in df.columns if c.endswith('_fbref')]:
+        df[c] = df[c + '_fbref'].combine_first(df[c])
+        df = df.drop(columns=[c + '_fbref'])
     df.loc[df['is_gk'] == True, 'position'] = 'GK'  # noqa: E712
     df['Age'] = df['Age'].fillna(pd.Series(pd.array(df['age_gk'], dtype='Int64'), index=df.index))
     return df.drop(columns=['gk_key', 'is_gk', 'age_gk'])
