@@ -9,14 +9,14 @@ Avrupa'nın 5 Büyük Ligi'ndeki oyuncuların detaylı hücum, pas ve savunma me
 
 ## 🚀 Proje Hakkında
 
-Bu proje, futbol veri analitiğini kolaylaştırmak amacıyla tasarlanmıştır. **Understat** üzerinden çekilen güncel performans verileri (xG, xA, xGChain, xGBuildup vb.) ile **FBref** kaynaklı oyuncu doğum tarihleri, özel geliştirilmiş bir **Yapay Zeka Destekli Bulanık Eşleştirme (Fuzzy Matching)** algoritması ile birleştirilmektedir. 
+Bu proje, futbol veri analitiğini kolaylaştırmak amacıyla tasarlanmıştır. **PitchAPI** üzerinden çekilen güncel performans verileri (xG, xA, xGChain, xGBuildup vb.) ile **FBref** kaynaklı oyuncu yaşları ve mevkileri, özel geliştirilmiş bir **Yapay Zeka Destekli Bulanık Eşleştirme (Fuzzy Matching)** algoritması ile birleştirilmektedir. 
 
 Böylece isimler farklı formatlarda yazılmış olsa bile (örn. *Kylian Mbappé* ile *Kylian Mbappe-Lottin*), sistem oyuncuları otomatik tanır ve yaş, mevki, dakika filtrelerinin kusursuz çalışmasını sağlar.
 
 ## ✨ Öne Çıkan Özellikler
 
 - 🤖 **Akıllı Veri Eşleştirme:** Özel `super_temizle` fonksiyonu ve `difflib` algoritması sayesinde farklı veri setlerindeki özel karakterli ve uyumsuz isimler %80 benzerlik eşiğiyle otomatik eşleşir.
-- 🔄 **Tamamen Canlı Veri:** Understat ve FBref verileri her açılışta canlı çekilir, hiçbir CSV dosyası tutulmaz.
+- 🔄 **Tamamen Canlı Veri:** PitchAPI ve FBref verileri her açılışta canlı çekilir, hiçbir CSV dosyası tutulmaz.
 - 🎯 **Mevkiye Özel Sekmeler ve Tablolar:**
   - **Keskin Nişancılar:** Forvetler için Gol vs xG analizi.
   - **10 Numaralar & Kanatlar:** Playmaker'lar için Asist vs xA analizi.
@@ -29,11 +29,12 @@ Böylece isimler farklı formatlarda yazılmış olsa bile (örn. *Kylian Mbapp�
 
 Hiçbir veri dosyada tutulmaz. Pano her açıldığında (12 saatlik önbellekle) verileri canlı çeker:
 
-1. **İstatistikler:** [Understat](https://understat.com/) (xG, xA, xGChain, xGBuildup, dakika, gol vb.)
-2. **Yaşlar:** [FBref](https://fbref.com/) 5 Büyük Lig oyuncu tablosu
-3. **Kaleci Verileri:** [FBref](https://fbref.com/) 5 Büyük Lig kaleci tablosu (kurtarış %, yenilen gol, gol yemeden biten maç)
+1. **İstatistikler:** [PitchAPI](https://pitchapi.dev/) (xG, xA, xGChain, xGBuildup, şut, kilit pas, dakika, gol, asist). PitchAPI verileri maç maç verir; pano bu sezon oynanan maçları toplayıp sezon değerlerini kendisi hesaplar. Oynanmış bir maç yalnızca bir kez çekilir, bu yüzden ilk açılış birkaç dakika sürebilir.
+2. **Yedek kaynak:** [Understat](https://understat.com/). Kasım 2026'dan beri bakımda; geri gelirse PitchAPI'ye ulaşılamadığında otomatik kullanılır.
+3. **Yaş ve mevki:** [FBref](https://fbref.com/) 5 Büyük Lig oyuncu tablosu
+4. **Kaleci Verileri:** [FBref](https://fbref.com/) 5 Büyük Lig kaleci tablosu (kurtarış %, yenilen gol, gol yemeden biten maç)
 
-İki site de Cloudflare arkasında olduğu için istekler [ScraperAPI](https://www.scraperapi.com/) üzerinden gider.
+FBref ve Understat Cloudflare arkasında olduğu için onlara istekler [ScraperAPI](https://www.scraperapi.com/) üzerinden gider.
 
 ## 🛠️ Kurulum ve Çalıştırma
 
@@ -48,7 +49,7 @@ Hiçbir veri dosyada tutulmaz. Pano her açıldığında (12 saatlik önbellekle
    pip install -r requirements.txt
    ```
 
-3. ScraperAPI anahtarınızı ekleyin. `.streamlit/secrets.toml.example` dosyasını `.streamlit/secrets.toml` olarak kopyalayıp anahtarı yazın. Streamlit Cloud'da aynı satırı uygulamanın **Settings > Secrets** bölümüne ekleyin. Anahtar asla koda yazılmaz.
+3. API anahtarlarınızı ekleyin. `.streamlit/secrets.toml.example` dosyasını `.streamlit/secrets.toml` olarak kopyalayıp `PITCHAPI_KEY` ve `SCRAPER_API_KEY` değerlerini yazın. Streamlit Cloud'da aynı satırları uygulamanın **Settings > Secrets** bölümüne ekleyin. Anahtarlar asla koda yazılmaz.
 
 4. Uygulamayı başlatın:
    ```bash
@@ -58,8 +59,8 @@ Hiçbir veri dosyada tutulmaz. Pano her açıldığında (12 saatlik önbellekle
 ## 📜 Dosya Yapısı
 
 - `app.py`: Streamlit arayüzü, filtreler, grafikler ve benzerlik motoru.
-- `veri_kaynaklari.py`: Understat ve FBref'ten canlı veri çekme, isim eşleştirme (Fuzzy Matching) ve birleştirme.
-- `.streamlit/secrets.toml.example`: API anahtarı için örnek ayar dosyası.
+- `veri_kaynaklari.py`: PitchAPI, FBref ve (yedek) Understat'tan canlı veri çekme, isim eşleştirme (Fuzzy Matching) ve birleştirme.
+- `.streamlit/secrets.toml.example`: API anahtarları için örnek ayar dosyası.
 
 ---
 *Bu proje açık kaynaklıdır ve futbol veri analizine ilgi duyan herkesin katkısına açıktır.*

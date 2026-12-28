@@ -1,16 +1,20 @@
 """Scout panosunun canlı veri katmanı.
 
-Hiçbir veri dosyada tutulmaz: istatistikler Understat'tan, yaşlar ve kaleci
-istatistikleri FBref'ten, her çalıştırmada canlı olarak çekilir. İki site de
-Cloudflare arkasında olduğu için istekler ScraperAPI üzerinden gider.
+Hiçbir veri dosyada tutulmaz, her şey canlı çekilir:
+- xG, xA, xGChain, xGBuildup ve diğer istatistikler: PitchAPI (resmi API, ücretsiz anahtar).
+  Understat geri gelirse yedek kaynak olarak kullanılır.
+- Yaş, mevki ve kaleci istatistikleri: FBref.
+FBref ve Understat Cloudflare arkasında olduğu için onlara istekler ScraperAPI üzerinden gider.
 
 Bu modül Streamlit'e bağlı değildir; böylece tek başına test edilebilir.
 """
 import difflib
 import json
 import re
+import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from io import StringIO
 
@@ -198,6 +202,256 @@ def understat_cek(api_key, sezon=None, getir=None):
     return df, uyarilar
 
 
+# --- PITCHAPI --------------------------------------------------------------
+# Belgeler: https://pitchapi.dev/docs  (yanıtlar {"data": ...} ya da {"error": {...}} zarfında gelir)
+# PitchAPI istatistikleri maç bazında verir; sezon toplamlarını burada oynanan maçları toplayarak
+# hesaplıyoruz. Oynanmış bir maçın verisi değişmediği için her maç sadece bir kez çekilir.
+
+PITCH_URL = "https://api.pitchapi.dev/v1"
+# Panodaki lig adı -> (PitchAPI'deki adın sadeleştirilmiş hali, kabul edilen ülke kodları)
+PITCH_LIGLER = {
+    'ENG-Premier League': ('premierleague', {'ENG', 'GB', 'GB-ENG', 'UK', 'EN'}),
+    'ESP-La Liga': ('laliga', {'ESP', 'ES'}),
+    'GER-Bundesliga': ('bundesliga', {'GER', 'DE', 'DEU'}),
+    'ITA-Serie A': ('seriea', {'ITA', 'IT'}),
+    'FRA-Ligue 1': ('ligue1', {'FRA', 'FR'}),
+}
+_pitch_mac_onbellegi = {}
+_pitch_kilit = threading.Lock()
+
+
+class PitchIstemcisi:
+    """PitchAPI için küçük bir istemci: anahtar başlıkta gider, 429'da bekleyip tekrar dener."""
+
+    def __init__(self, api_key, timeout=30):
+        if not api_key:
+            raise VeriHatasi("PitchAPI anahtarı tanımlı değil.")
+        self.oturum = requests.Session()
+        self.oturum.headers.update({'X-API-KEY': api_key, 'Accept': 'application/json'})
+        self.timeout = timeout
+
+    def get(self, yol, params=None, deneme=4):
+        son_hata = None
+        for i in range(deneme):
+            try:
+                r = self.oturum.get(PITCH_URL + yol, params=params, timeout=self.timeout)
+            except requests.RequestException as e:
+                son_hata = type(e).__name__
+                time.sleep(2)
+                continue
+            if r.status_code == 429 or r.status_code >= 500:
+                son_hata = f"HTTP {r.status_code}"
+                try:
+                    bekle = float(r.headers.get('Retry-After', 2))
+                except ValueError:
+                    bekle = 2
+                time.sleep(min(max(bekle, 1), 30))
+                continue
+            try:
+                govde = r.json()
+            except ValueError:
+                raise VeriHatasi(f"PitchAPI JSON olmayan yanıt verdi (HTTP {r.status_code}).")
+            if isinstance(govde, dict) and govde.get('error'):
+                kod = govde['error'].get('code', r.status_code)
+                if kod == 'UNAUTHORIZED':
+                    raise VeriHatasi("PitchAPI anahtarı geçersiz (UNAUTHORIZED).")
+                raise VeriHatasi(f"PitchAPI {kod}: {govde['error'].get('message', '')}")
+            if not isinstance(govde, dict) or 'data' not in govde:
+                raise VeriHatasi(f"PitchAPI beklenmeyen yanıt verdi (HTTP {r.status_code}).")
+            return govde['data']
+        raise VeriHatasi(f"PitchAPI'ye ulaşılamadı ({son_hata}).")
+
+
+def pitch_sezonu(sezon_baslangic):
+    """'2026' -> '2026/2027' (PitchAPI sonbahar-ilkbahar ligleri için eğik çizgili biçim)."""
+    y = int(sezon_baslangic)
+    return f"{y}/{y + 1}"
+
+
+def _sade(metin):
+    return re.sub(r'[^a-z0-9]', '', unicodedata.normalize('NFKD', str(metin or '')).lower())
+
+
+def pitch_ligleri_bul(istemci, sezon_baslangic):
+    """5 ligin PitchAPI kimliklerini ve sezon değerini bulur: {lig_adi: (lig_id, sezon)}."""
+    ligler = istemci.get('/leagues').get('leagues', [])
+    hedef_sezon = pitch_sezonu(sezon_baslangic)
+    bulunan = {}
+    for lig_adi, (ad, ulkeler) in PITCH_LIGLER.items():
+        adaylar = [l for l in ligler if _sade(l.get('name')) == ad]
+        uygun = [l for l in adaylar if str(l.get('country_code', '')).upper() in ulkeler]
+        if not uygun:
+            continue
+        lig = uygun[0]
+        sezonlar = lig.get('seasons') or []
+        sezon = hedef_sezon if hedef_sezon in sezonlar else (str(sezon_baslangic) if str(sezon_baslangic) in sezonlar else None)
+        bulunan[lig_adi] = (lig['id'], sezon)
+    return bulunan
+
+
+# /matches/{id}/players içindeki istatistikleri anahtar ya da etiketle bulmak için
+PITCH_ISTATISTIKLER = {
+    'goals': ({'goals'}, {'goals'}),
+    'assists': ({'assists', 'goal_assist'}, {'assists'}),
+    'xg': ({'expected_goals', 'xg'}, {'expected goals (xg)', 'expected goals', 'xg'}),
+    'xa': ({'expected_assists', 'xa'}, {'expected assists (xa)', 'expected assists', 'xa'}),
+    'shots': ({'total_shots', 'shots'}, {'total shots', 'shots'}),
+    'minutes': ({'minutes_played', 'mins_played', 'minutes'}, {'minutes played', 'minutes'}),
+    'saves': ({'saves'}, {'saves'}),
+}
+
+
+def pitch_stat_degerleri(gruplar):
+    """Bir oyuncunun stat gruplarını {istatistik: değer} sözlüğüne çevirir."""
+    sonuc = {}
+    for grup in gruplar or []:
+        for etiket, giris in (grup.get('stats') or {}).items():
+            anahtar = str((giris or {}).get('key', '')).lower()
+            stat = (giris or {}).get('stat') or {}
+            deger = stat.get('value')
+            if deger is None:
+                continue
+            etiket = str(etiket).strip().lower()
+            for ad, (anahtarlar, etiketler) in PITCH_ISTATISTIKLER.items():
+                if ad not in sonuc and (anahtar in anahtarlar or etiket in etiketler):
+                    sonuc[ad] = deger
+    return sonuc
+
+
+def pitch_mac_satirlari(istemci, mac_id, takimlar):
+    """Bir maçtaki her oyuncunun satırını döndürür (iki istek: /players ve /advanced/players)."""
+    with _pitch_kilit:
+        if mac_id in _pitch_mac_onbellegi:
+            return _pitch_mac_onbellegi[mac_id]
+
+    satirlar = {}
+    for p in istemci.get(f'/matches/{mac_id}/players') or []:
+        oyuncu = p.get('player') or {}
+        if not oyuncu.get('id'):
+            continue
+        stat = pitch_stat_degerleri(p.get('stats'))
+        satirlar[oyuncu['id']] = {
+            'player_id': oyuncu['id'], 'player': oyuncu.get('name'),
+            'team': takimlar.get(p.get('team_id'), p.get('team_id')),
+            'is_gk': 'saves' in stat,
+            'minutes': stat.get('minutes', 0), 'goals': stat.get('goals', 0), 'assists': stat.get('assists', 0),
+            'shots': stat.get('shots', 0), 'xG': stat.get('xg'), 'xA_fotmob': stat.get('xa'),
+            'key_passes': 0, 'xA': None, 'xGChain': None, 'xGBuildup': None, 'games': 1,
+        }
+
+    try:
+        ileri = istemci.get(f'/matches/{mac_id}/advanced/players') or {}
+    except VeriHatasi:
+        ileri = {}   # ANALYTICS_UNAVAILABLE: bu maç için ileri metrik yok, temel satırlar yine de sayılır
+    for p in ileri.get('players') or []:
+        oyuncu = p.get('player') or {}
+        s = satirlar.setdefault(oyuncu.get('id'), {
+            'player_id': oyuncu.get('id'), 'player': oyuncu.get('name'),
+            'team': takimlar.get(p.get('team_id'), p.get('team_id')), 'is_gk': False,
+            'minutes': 0, 'goals': 0, 'assists': 0, 'shots': 0, 'xG': None, 'xA_fotmob': None,
+            'key_passes': 0, 'xA': None, 'xGChain': None, 'xGBuildup': None, 'games': 1,
+        })
+        yaratim = p.get('creation') or {}
+        pas = p.get('passing') or {}
+        if p.get('minutes_played') is not None:
+            s['minutes'] = p['minutes_played']
+        s['key_passes'] = pas.get('key_passes', 0) or 0
+        if not s['assists']:
+            s['assists'] = pas.get('assists', 0) or 0
+        s['xA'] = yaratim.get('xag')          # pasların yarattığı şutların xG'si (Understat'ın xA'sı gibi)
+        s['xGChain'] = yaratim.get('xg_chain')
+        s['xGBuildup'] = yaratim.get('xg_buildup')
+        if p.get('goalkeeping'):
+            s['is_gk'] = True
+
+    sonuc = [r for r in satirlar.values() if r.get('player_id')]
+    for r in sonuc:
+        if r['xA'] is None:
+            r['xA'] = r.pop('xA_fotmob', None)
+        else:
+            r.pop('xA_fotmob', None)
+    with _pitch_kilit:
+        _pitch_mac_onbellegi[mac_id] = sonuc
+    return sonuc
+
+
+def pitch_cek(api_key, sezon=None, istemci=None, isci=6):
+    """5 ligin oynanmış tüm maçlarını toplayıp oyuncu başına sezon değerleri çıkarır.
+
+    (DataFrame, uyarı listesi) döndürür; kolonlar understat_cek ile aynıdır.
+    """
+    sezon = sezon or guncel_sezon()
+    istemci = istemci or PitchIstemcisi(api_key)
+    uyarilar = []
+    ligler = pitch_ligleri_bul(istemci, sezon)
+    for lig_adi in PITCH_LIGLER:
+        if lig_adi not in ligler:
+            uyarilar.append(f"{lig_adi}: PitchAPI lig listesinde bulunamadı.")
+
+    isler = []   # (lig_adi, mac_id, takimlar)
+    for lig_adi, (lig_id, lig_sezonu) in ligler.items():
+        params = {'status': 'played'}
+        if lig_sezonu:
+            params['season'] = lig_sezonu
+        try:
+            veri = istemci.get(f'/leagues/{lig_id}/matches', params=params) or {}
+        except VeriHatasi as e:
+            uyarilar.append(f"{lig_adi}: maç listesi alınamadı ({e})")
+            continue
+        for m in veri.get('matches') or []:
+            if str(m.get('status') or '').lower() in ('upcoming', 'scheduled', 'postponed', 'cancelled', 'canceled', 'live'):
+                continue
+            takimlar = {}
+            for taraf in ('home_team', 'away_team'):
+                t = m.get(taraf) or {}
+                if t.get('id'):
+                    takimlar[t['id']] = t.get('name')
+            isler.append((lig_adi, m['id'], takimlar))
+
+    satirlar, hatali = [], 0
+
+    def calis(is_):
+        lig_adi, mac_id, takimlar = is_
+        return lig_adi, pitch_mac_satirlari(istemci, mac_id, takimlar)
+
+    with ThreadPoolExecutor(max_workers=isci) as havuz:
+        for gelecek in [havuz.submit(calis, i) for i in isler]:
+            try:
+                lig_adi, mac_satirlari = gelecek.result()
+            except VeriHatasi:
+                hatali += 1
+                continue
+            for r in mac_satirlari:
+                satirlar.append(dict(r, league=lig_adi))
+    if hatali:
+        uyarilar.append(f"{hatali} maçın verisi alınamadı, toplamlara katılmadı.")
+
+    df = pd.DataFrame(satirlar)
+    if df.empty:
+        return df, uyarilar
+    for c in ['minutes', 'goals', 'assists', 'shots', 'key_passes', 'xG', 'xA', 'xGChain', 'xGBuildup']:
+        df[c] = pd.to_numeric(df[c], errors='coerce')
+    toplam = df.groupby(['player_id', 'league'], as_index=False).agg(
+        player=('player', 'last'),
+        team=('team', lambda t: ','.join(dict.fromkeys(x for x in t if x))),
+        is_gk=('is_gk', 'max'), games=('games', 'sum'),
+        minutes=('minutes', 'sum'), goals=('goals', 'sum'), assists=('assists', 'sum'),
+        shots=('shots', 'sum'), key_passes=('key_passes', 'sum'),
+        xG=('xG', lambda x: x.sum(min_count=1)), xA=('xA', lambda x: x.sum(min_count=1)),
+        xGChain=('xGChain', lambda x: x.sum(min_count=1)), xGBuildup=('xGBuildup', lambda x: x.sum(min_count=1)),
+    )
+    if toplam['xG'].isna().all():
+        uyarilar.append("PitchAPI oyuncu xG değerini beklenen alanda vermedi; xG grafikleri boş kalabilir.")
+    toplam['position'] = toplam['is_gk'].map(lambda g: 'GK' if g else '')
+    toplam = toplam.drop(columns=['is_gk', 'player_id'])
+    for c in ['minutes', 'goals', 'assists', 'shots', 'key_passes', 'xG', 'xA', 'xGChain', 'xGBuildup']:
+        toplam[c] = toplam[c].fillna(0)
+    toplam['goals'] = toplam['goals'].astype(int)
+    toplam['assists'] = toplam['assists'].astype(int)
+    toplam.columns = [c.lower() for c in toplam.columns]
+    return toplam, uyarilar
+
+
 # --- FBREF -----------------------------------------------------------------
 
 def fbref_tablosu_ayikla(html, tablo_id):
@@ -243,19 +497,31 @@ def fbref_yas_coz(yas, dogum_yili=None, bugun=None):
     return pd.NA
 
 
-def fbref_yaslari_cek(api_key, getir=None):
-    """5 ligdeki tüm oyuncuların yaşını {temiz_isim: yaş} olarak döndürür."""
+def fbref_mevki_coz(pos):
+    """FBref 'FW,MF' -> Understat tarzı 'F M' (ilk harf birincil mevki)."""
+    harita = {'GK': 'GK', 'DF': 'D', 'MF': 'M', 'FW': 'F'}
+    parcalar = [harita[p.strip()] for p in str(pos or '').split(',') if p.strip() in harita]
+    return ' '.join(parcalar)
+
+
+def fbref_oyuncu_bilgisi_cek(api_key, getir=None):
+    """5 ligdeki oyuncuların yaşını ve mevkisini {temiz_isim: (yaş, mevki)} olarak döndürür."""
     getir = getir or sayfa_getir
     df = fbref_tablosu_ayikla(getir(FBREF_STANDART_URL, api_key), 'stats_standard')
     if 'Player' not in df.columns or not ({'Age', 'Born'} & set(df.columns)):
         raise VeriHatasi(f"FBref oyuncu tablosunda Player/Age kolonları yok: {list(df.columns)[:12]}")
+    bos = pd.Series([pd.NA] * len(df))
     sozluk = {}
-    for isim, yas, dogum in zip(df['Player'], df.get('Age', pd.Series([pd.NA] * len(df))), df.get('Born', pd.Series([pd.NA] * len(df)))):
+    for isim, yas, dogum, pos in zip(df['Player'], df.get('Age', bos), df.get('Born', bos), df.get('Pos', bos)):
         anahtar = super_temizle(isim)
-        y = fbref_yas_coz(yas, dogum)
-        if anahtar and pd.notna(y) and anahtar not in sozluk:
-            sozluk[anahtar] = y
+        if anahtar and anahtar not in sozluk:
+            sozluk[anahtar] = (fbref_yas_coz(yas, dogum), fbref_mevki_coz(pos))
     return sozluk
+
+
+def fbref_yaslari_cek(api_key, getir=None):
+    """Geriye uyumluluk: sadece {temiz_isim: yaş}."""
+    return {k: y for k, (y, _) in fbref_oyuncu_bilgisi_cek(api_key, getir).items() if pd.notna(y)}
 
 
 def fbref_kalecileri_cek(api_key, getir=None):
@@ -280,17 +546,31 @@ def fbref_kalecileri_cek(api_key, getir=None):
 
 # --- BİRLEŞTİRME -------------------------------------------------------------
 
-def yaslari_ekle(df, yas_sozlugu, cutoff=0.80):
-    """Her oyuncuya yaş ekler: önce birebir isim, sonra bulanık eşleşme."""
-    anahtarlar = list(yas_sozlugu.keys())
-    yaslar = []
-    for k in df['merge_key']:
-        if k in yas_sozlugu:
-            yaslar.append(yas_sozlugu[k])
+def _eslestir(anahtarlar_df, sozluk, cutoff):
+    anahtarlar = list(sozluk.keys())
+    for k in anahtarlar_df:
+        if k in sozluk:
+            yield sozluk[k]
             continue
         m = difflib.get_close_matches(k, anahtarlar, n=1, cutoff=cutoff) if k else []
-        yaslar.append(yas_sozlugu[m[0]] if m else pd.NA)
-    df['Age'] = pd.array(yaslar, dtype='Int64')
+        yield sozluk[m[0]] if m else None
+
+
+def yaslari_ekle(df, sozluk, cutoff=0.80):
+    """Her oyuncuya yaş ekler (önce birebir isim, sonra bulanık eşleşme).
+
+    sozluk {isim: yaş} ya da {isim: (yaş, mevki)} olabilir; mevki varsa, kaynaktan mevki
+    gelmeyen oyuncuların (PitchAPI'de sadece kaleciler işaretli) mevkisi de doldurulur.
+    """
+    eslesen = list(_eslestir(df['merge_key'], sozluk, cutoff))
+    yaslar = [(e[0] if isinstance(e, tuple) else e) if e is not None else pd.NA for e in eslesen]
+    df['Age'] = pd.array([y if pd.notna(y) else pd.NA for y in yaslar], dtype='Int64')
+    if eslesen and any(isinstance(e, tuple) for e in eslesen if e is not None):
+        mevkiler = [e[1] if isinstance(e, tuple) else '' for e in eslesen]
+        if 'position' not in df.columns:
+            df['position'] = ''
+        bos = df['position'].fillna('').astype(str).str.strip() == ''
+        df.loc[bos, 'position'] = [m for m, b in zip(mevkiler, bos) if b]
     return df
 
 

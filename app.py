@@ -13,14 +13,15 @@ st.set_page_config(page_title="Scout Pano", layout="wide")
 st.title("⚽ Dinamik Oyuncu Scout Panosu")
 
 
-# --- 2. API ANAHTARI ---
-# Anahtar koda yazılmaz: Streamlit Cloud'da Settings > Secrets'e, yerelde .streamlit/secrets.toml'a
-# SCRAPER_API_KEY = "..." olarak eklenir (ya da SCRAPER_API_KEY ortam değişkeni olarak verilir).
-def api_anahtari():
+# --- 2. API ANAHTARLARI ---
+# Anahtarlar koda yazılmaz: Streamlit Cloud'da Settings > Secrets'e, yerelde .streamlit/secrets.toml'a eklenir.
+#   PITCHAPI_KEY    -> xG, xA, xGChain, xGBuildup ve diğer istatistikler (pitchapi.dev, ücretsiz)
+#   SCRAPER_API_KEY -> FBref (yaş, mevki, kaleci) ve yedek kaynak Understat
+def anahtar_oku(ad):
     try:
-        return st.secrets["SCRAPER_API_KEY"]
+        return st.secrets[ad]
     except Exception:
-        return os.environ.get("SCRAPER_API_KEY")
+        return os.environ.get(ad)
 
 
 # --- 3. CANLI VERİ (her kaynak ayrı önbellekte, 12 saatte bir yenilenir) ---
@@ -56,9 +57,40 @@ def understat_verisi_guvenli(api_key, sezon):
     return sonuc
 
 
-@st.cache_data(ttl=43200, show_spinner="FBref'ten oyuncu yaşları çekiliyor...")
-def fbref_yaslari(api_key):
-    return vk.fbref_yaslari_cek(api_key)
+@st.cache_data(ttl=43200, show_spinner="PitchAPI'den bu sezonun maçları toplanıyor (ilk açılış birkaç dakika sürebilir)...")
+def pitch_verisi(api_key, sezon):
+    df, uyarilar = vk.pitch_cek(api_key, sezon)
+    if df.empty:
+        raise vk.VeriHatasi(" | ".join(uyarilar) or "PitchAPI boş yanıt verdi.")
+    return df, uyarilar
+
+
+def istatistikleri_getir(pitch_key, scraper_key):
+    """Önce PitchAPI, olmazsa Understat (geri geldiyse). (df, uyarılar, kaynak adı) döndürür."""
+    sezon = vk.guncel_sezon()
+    hatalar = []
+    if pitch_key:
+        try:
+            df, uyarilar = pitch_verisi(pitch_key, sezon)
+            return df, uyarilar, "PitchAPI"
+        except vk.VeriHatasi as e:
+            hatalar.append(f"PitchAPI: {e}")
+    else:
+        hatalar.append("PitchAPI: anahtar tanımlı değil (Secrets'e PITCHAPI_KEY ekleyin).")
+    if scraper_key:
+        try:
+            df, uyarilar = understat_verisi_guvenli(scraper_key, sezon)
+            return df, uyarilar, "Understat"
+        except vk.UnderstatBakimda:
+            hatalar.append("Understat: bakımda (\"We will come back soon\").")
+        except vk.VeriHatasi as e:
+            hatalar.append(f"Understat: {e}")
+    raise vk.VeriHatasi(" | ".join(hatalar))
+
+
+@st.cache_data(ttl=43200, show_spinner="FBref'ten oyuncu yaşları ve mevkileri çekiliyor...")
+def fbref_oyuncu_bilgisi(api_key):
+    return vk.fbref_oyuncu_bilgisi_cek(api_key)
 
 
 @st.cache_data(ttl=43200, show_spinner="FBref'ten kaleci istatistikleri çekiliyor...")
@@ -77,34 +109,35 @@ def sade_pozisyon_bul(poz_metni):
     return 'Diğer'
 
 
-def verileri_hazirla(api_key):
+def verileri_hazirla(pitch_key, scraper_key):
     try:
-        df_istatistik, uyarilar = understat_verisi_guvenli(api_key, vk.guncel_sezon())
-    except vk.UnderstatBakimda:
-        st.info("🛠️ Understat şu anda bakımda ve hiçbir sayfasında veri vermiyor (\"We will come back soon\"). "
-                "Site geri gelince pano kendiliğinden çalışacak; 30 dakikada bir yeniden denenir.")
-        return pd.DataFrame()
+        df_istatistik, uyarilar, kaynak = istatistikleri_getir(pitch_key, scraper_key)
     except vk.VeriHatasi as e:
         for u in str(e).split(" | "):
-            st.warning(f"⚠️ Understat: {u}")
-        st.error("🚨 Understat'tan hiç veri çekilemedi. Biraz sonra sayfayı yenileyin.")
+            st.warning(f"⚠️ {u}")
+        st.error("🚨 Hiçbir kaynaktan istatistik çekilemedi. Biraz sonra sayfayı yenileyin.")
         return pd.DataFrame()
     for u in uyarilar:
-        st.warning(f"⚠️ Understat: {u}")
+        st.warning(f"⚠️ {kaynak}: {u}")
+    st.caption(f"İstatistikler: {kaynak} · Yaş, mevki ve kaleci verisi: FBref")
 
     df_istatistik = df_istatistik.copy()
     df_istatistik['merge_key'] = df_istatistik['player'].apply(vk.super_temizle)
 
-    # Yaşlar (FBref)
+    # Yaş ve mevki (FBref)
     try:
-        df_istatistik = vk.yaslari_ekle(df_istatistik, fbref_yaslari(api_key))
+        if not scraper_key:
+            raise vk.VeriHatasi("SCRAPER_API_KEY tanımlı değil.")
+        df_istatistik = vk.yaslari_ekle(df_istatistik, fbref_oyuncu_bilgisi(scraper_key))
     except vk.VeriHatasi as e:
-        st.warning(f"⚠️ Yaşlar çekilemedi, U23 filtresi boş kalabilir: {e}")
+        st.warning(f"⚠️ Yaş ve mevki çekilemedi, U23 ve mevki filtreleri eksik kalabilir: {e}")
         df_istatistik['Age'] = pd.array([pd.NA] * len(df_istatistik), dtype='Int64')
 
     # Kaleciler (FBref)
     try:
-        df_istatistik = vk.kalecileri_ekle(df_istatistik, fbref_kalecileri(api_key))
+        if not scraper_key:
+            raise vk.VeriHatasi("SCRAPER_API_KEY tanımlı değil.")
+        df_istatistik = vk.kalecileri_ekle(df_istatistik, fbref_kalecileri(scraper_key))
     except vk.VeriHatasi as e:
         st.warning(f"⚠️ Kaleci istatistikleri çekilemedi: {e}")
 
@@ -124,13 +157,14 @@ def verileri_hazirla(api_key):
     return df_istatistik
 
 
-API_KEY = api_anahtari()
-if not API_KEY:
-    st.error("🔑 ScraperAPI anahtarı bulunamadı. Streamlit Cloud'da Settings > Secrets bölümüne "
-             "`SCRAPER_API_KEY = \"...\"` satırını ekleyin.")
+PITCH_KEY = anahtar_oku("PITCHAPI_KEY")
+SCRAPER_KEY = anahtar_oku("SCRAPER_API_KEY")
+if not (PITCH_KEY or SCRAPER_KEY):
+    st.error("🔑 API anahtarı bulunamadı. Streamlit Cloud'da Settings > Secrets bölümüne "
+             "`PITCHAPI_KEY = \"...\"` ve `SCRAPER_API_KEY = \"...\"` satırlarını ekleyin.")
     st.stop()
 
-df = verileri_hazirla(API_KEY)
+df = verileri_hazirla(PITCH_KEY, SCRAPER_KEY)
 
 # --- TABLOLAR İÇİN DİNAMİK RENKLENDİRME ---
 def dinamik_renklendir(row):
